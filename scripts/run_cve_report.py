@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 from pathlib import Path
 
@@ -39,6 +41,130 @@ def _write_private_json(path: Path, value: object) -> None:
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         json.dump(value, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
+
+
+def _merge_cve_exports(existing: dict[str, object], incoming: dict[str, object]) -> tuple[dict[str, object], int]:
+    old_software = existing.get("software", [])
+    new_software = incoming.get("software", [])
+    if not isinstance(old_software, list) or not isinstance(new_software, list):
+        raise ValueError("CVE-экспорт должен содержать массив software")
+    merged = dict(existing)
+    merged.setdefault("schema_version", incoming.get("schema_version", 1))
+    merged["generated_at"] = incoming.get("generated_at") or existing.get("generated_at")
+    software = list(old_software)
+    seen = {(str(row.get("asset_id", "")), str(row.get("name", "")).casefold(),
+             str(row.get("version") or "")) for row in old_software if isinstance(row, dict)}
+    added = 0
+    for row in new_software:
+        if not isinstance(row, dict):
+            continue
+        key = (str(row.get("asset_id", "")), str(row.get("name", "")).casefold(), str(row.get("version") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        software.append(row)
+        added += 1
+    merged["software"] = software
+
+    assets = {str(row.get("asset_id", "")): row for row in existing.get("assets", []) if isinstance(row, dict)}
+    for row in incoming.get("assets", []):
+        if isinstance(row, dict) and row.get("asset_id"):
+            assets[str(row["asset_id"])] = {**assets.get(str(row["asset_id"]), {}), **row}
+    if assets:
+        merged["assets"] = list(assets.values())
+    return merged, added
+
+
+def _latest_vm_archive() -> Path | None:
+    archive_dir = ROOT.parent / "vm-collector" / "vm-collection-archives"
+    if not archive_dir.is_dir() or archive_dir.is_symlink():
+        return None
+    archives = [path for path in archive_dir.glob("*.tar.gz.age") if path.is_file() and not path.is_symlink()]
+    return max(archives, key=lambda path: path.stat().st_mtime_ns, default=None)
+
+
+def _age_identity(vm_root: Path) -> Path:
+    configured = os.environ.get("VM_COLLECTOR_AGE_IDENTITY")
+    if not configured:
+        security_path = vm_root / "config/security.json"
+        if security_path.is_symlink():
+            raise ValueError("символическая ссылка конфигурации vm-collector запрещена")
+        config = json.loads(security_path.read_text(encoding="utf-8"))
+        configured = str(config.get("archive", {}).get("identity_file", ""))
+    identity = Path(configured).expanduser()
+    if not identity.is_absolute():
+        identity = vm_root / identity
+    if identity.is_symlink() or not identity.is_file():
+        raise ValueError("не найден закрытый age identity из VM_COLLECTOR_AGE_IDENTITY или config/security.json")
+    if identity.stat().st_mode & 0o077:
+        raise ValueError("права файла age identity должны быть 0600")
+    return identity
+
+
+def _extract_vm_inventory(archive: Path, identity: Path, destination: Path) -> None:
+    if shutil.which("age") is None:
+        raise ValueError("для импорта свежего vm-collector snapshot требуется age в PATH")
+    tar_path = destination / "snapshot.tar.gz"
+    descriptor = os.open(tar_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as output:
+        result = subprocess.run(["age", "--decrypt", "--identity", str(identity), str(archive)],
+                                stdout=output, stderr=subprocess.PIPE, check=False, timeout=180)
+    if result.returncode:
+        raise ValueError("не удалось расшифровать свежий vm-collector архив; проверьте age identity")
+    try:
+        with tarfile.open(tar_path, mode="r:gz") as bundle:
+            members = [member for member in bundle.getmembers()
+                       if member.isfile() and Path(member.name).name == "inventory.json"
+                       and not Path(member.name).is_absolute() and ".." not in Path(member.name).parts]
+            if len(members) != 1 or members[0].size > 256 * 1024 * 1024:
+                raise ValueError("архив должен содержать ровно один inventory.json размером не более 256 MiB")
+            source = bundle.extractfile(members[0])
+            if source is None:
+                raise ValueError("не удалось прочитать inventory.json из свежего архива")
+            inventory_path = destination / "inventory.json"
+            descriptor = os.open(inventory_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as output:
+                shutil.copyfileobj(source, output)
+    except tarfile.TarError as error:
+        raise ValueError("свежий vm-collector архив не является корректным tar.gz") from error
+
+
+def _refresh_from_latest_vm_archive(requested: Path, executable: Path) -> Path | None:
+    if requested.is_symlink():
+        raise ValueError(f"символическая ссылка CVE-экспорта не разрешена: {requested}")
+    archive = _latest_vm_archive()
+    if archive is None:
+        return None
+    base = requested if requested.is_file() else ROOT / "cve-matching.json"
+    if base.is_symlink():
+        raise ValueError(f"символическая ссылка CVE-экспорта не разрешена: {base}")
+    if base.is_file() and archive.stat().st_mtime_ns <= base.stat().st_mtime_ns:
+        return None
+
+    vm_root = ROOT.parent / "vm-collector"
+    identity = _age_identity(vm_root)
+    temp_root = Path("/private/tmp") if Path("/private/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="software-inventory-vm-", dir=temp_root) as temporary:
+        temp_dir = Path(temporary)
+        temp_dir.chmod(0o700)
+        print(f"[Данные] Найден более свежий vm-collector архив {archive.name}; проверяю отсутствующие пакеты.", flush=True)
+        _extract_vm_inventory(archive, identity, temp_dir)
+        imported_inventory = temp_dir / "normalized-inventory.json"
+        imported_export = temp_dir / "fresh-cve-matching.json"
+        command = [str(executable), "import", str(temp_dir / "inventory.json"),
+                   "--output", str(imported_inventory), "--cve-output", str(imported_export)]
+        completed = subprocess.run(command, cwd=ROOT, check=False)
+        if completed.returncode or not imported_export.is_file():
+            raise ValueError(f"импорт свежего vm-collector snapshot завершился с кодом {completed.returncode}")
+        incoming = json.loads(imported_export.read_text(encoding="utf-8"))
+        current = json.loads(base.read_text(encoding="utf-8")) if base.is_file() else {"schema_version": 1, "software": []}
+        if not isinstance(current, dict) or not isinstance(incoming, dict):
+            raise ValueError("CVE-экспорт должен быть JSON-объектом")
+        merged, added = _merge_cve_exports(current, incoming)
+        merged["latest_vm_snapshot"] = archive.name
+        _write_private_json(requested, merged)
+        print(f"[Данные] CVE-экспорт обновлён: добавлено новых записей ПО {added}; всего {len(merged['software'])}.", flush=True)
+    return requested
 
 
 def _resolve_inventory_export(requested: Path, was_explicit: bool, collector_inputs: list[Path],
@@ -144,9 +270,13 @@ def main() -> int:
         executable = Path(found)
 
     try:
+        if not input_was_explicit and not collector_inputs:
+            refreshed = _refresh_from_latest_vm_archive(input_path, executable)
+            if refreshed is not None:
+                input_path = refreshed
         input_path = _resolve_inventory_export(input_path, input_was_explicit,
                                                collector_inputs, inventory_output, executable)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, EOFError) as error:
         parser.error(str(error))
 
     command = [
