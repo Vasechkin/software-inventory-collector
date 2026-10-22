@@ -1,10 +1,13 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from software_inventory.analysis import _validate, analyze
+from software_inventory.analysis import _decode_json_object, _relevant_software, _validate, analyze
+from software_inventory.report import render_markdown, write_markdown
 
 
 class Response:
@@ -22,10 +25,21 @@ class Response:
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_decode_json_object_with_model_preamble(self):
+        value = _decode_json_object('Schema: {"results": []}. Final: {"results": [1]}')
+        self.assertEqual(value, {"results": [1]})
+
     def test_model_cannot_claim_not_affected(self):
         with self.assertRaises(ValueError):
             _validate({"results": [{"asset_id": "a", "cve_id": "CVE-1", "status": "NOT_AFFECTED",
                                      "rationale": "no", "evidence": ["x"]}]}, {("a", "CVE-1")})
+
+    def test_validate_ignores_non_schema_extras_and_normalizes_status(self):
+        result = _validate({"results": [{"asset_id": "a", "cve_id": "CVE-1", "status": "unknown",
+                                          "rationale": "not enough evidence", "evidence": [], "extra": "ignored"}],
+                            "thinking": "ignored"}, {("a", "CVE-1")})
+        self.assertEqual(result[0]["status"], "UNKNOWN")
+        self.assertNotIn("extra", result[0])
 
     @patch("software_inventory.analysis.urllib.request.urlopen")
     def test_batches_and_deterministic_version_status(self, urlopen):
@@ -41,12 +55,78 @@ class AnalysisTests(unittest.TestCase):
                 {"id": "CVE-2", "description": "test"}
             ]}))
             output = root / "result.json"
-            code = analyze(root / "inventory.json", root / "cves.json", output)
+            progress = io.StringIO()
+            with redirect_stderr(progress):
+                code = analyze(root / "inventory.json", root / "cves.json", output)
             result = json.loads(output.read_text())
         self.assertEqual(code, 0)
         self.assertEqual(len(urlopen.call_args_list), 1)
         self.assertEqual({row["cve_id"]: row["status"] for row in result["results"]},
                          {"CVE-1": "AFFECTED", "CVE-2": "UNKNOWN"})
+        self.assertIn("[CVE] Прогресс", progress.getvalue())
+        self.assertIn("[Ollama] Запрос завершён", progress.getvalue())
+
+    @patch("software_inventory.analysis.urllib.request.urlopen")
+    def test_irrelevant_software_does_not_overflow_context(self, urlopen):
+        urlopen.return_value = Response({"results": [{"asset_id": "a", "cve_id": "CVE-1", "status": "UNKNOWN",
+                                                        "rationale": "insufficient", "evidence": []}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            software = [{"asset_id": "a", "name": f"unrelated-package-{index}", "version": "1.0.0"}
+                        for index in range(500)]
+            software.append({"asset_id": "a", "name": "PHP", "version": "8.3.35"})
+            (root / "inventory.json").write_text(json.dumps({"software": software}))
+            (root / "cves.json").write_text(json.dumps({"cves": [{"id": "CVE-1", "vendor": "PHP",
+                                                                        "product": "PHP", "description": "PHP issue"}]}))
+            output = root / "result.json"
+            code = analyze(root / "inventory.json", root / "cves.json", output, max_context_chars=2000)
+            result = json.loads(output.read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(len(urlopen.call_args_list), 1)
+        sent_prompt = json.loads(urlopen.call_args.args[0].data)["prompt"]
+        self.assertIn("PHP", sent_prompt)
+        self.assertNotIn("unrelated-package-", sent_prompt)
+        self.assertEqual(result["results"][0]["status"], "UNKNOWN")
+
+    @patch("software_inventory.analysis.urllib.request.urlopen")
+    def test_no_product_match_skips_model_and_returns_unknown(self, urlopen):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "inventory.json").write_text(json.dumps({"software": [
+                {"asset_id": "a", "name": "unrelated-product", "version": "1.0"}
+            ]}))
+            (root / "cves.json").write_text(json.dumps({"cves": [
+                {"id": "CVE-1", "vendor": "ExampleVendor", "product": "ExampleProduct"}
+            ]}))
+            output = root / "result.json"
+            code = analyze(root / "inventory.json", root / "cves.json", output)
+            result = json.loads(output.read_text())
+        self.assertEqual(code, 0)
+        urlopen.assert_not_called()
+        self.assertEqual(result["results"][0]["status"], "UNKNOWN")
+
+    def test_product_match_requires_exact_specific_token(self):
+        rows = [
+            {"asset_id": "a", "name": "Complex Server Pro"},
+            {"asset_id": "a", "name": "Plex Media Server"},
+        ]
+        self.assertEqual(_relevant_software(rows, [{"vendor": "Plex", "product": "Plex Media Server"}]), [rows[1]])
+
+    def test_markdown_report_summarizes_statuses_and_is_private(self):
+        data = {"model": "qwen3:30b", "results": [
+            {"asset_id": "asset-1", "cve_id": "CVE-1", "status": "AFFECTED",
+             "rationale": "possible match", "evidence": ["PHP 8.3"]},
+            {"asset_id": "asset-2", "cve_id": "CVE-1", "status": "UNKNOWN",
+             "rationale": "needs verification", "evidence": []},
+        ], "errors": []}
+        markdown = render_markdown(data)
+        self.assertIn("`AFFECTED` — 1", markdown)
+        self.assertIn("`UNKNOWN` — 1", markdown)
+        self.assertIn("CVE-1", markdown)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.md"
+            write_markdown(data, path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     @patch("software_inventory.analysis.urllib.request.urlopen")
     def test_invalid_model_output_becomes_unknown(self, urlopen):

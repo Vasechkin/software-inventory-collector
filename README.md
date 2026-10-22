@@ -37,6 +37,30 @@ software-inventory analyze-cve --input ./out/cve-matching.json --cves ./cves.jso
 
 Для изолированного тестового запроса задайте `--model` (по умолчанию `qwen3:30b`), `--endpoint` (по умолчанию `http://localhost:11434`), `--timeout`, `--retries`, `--max-context-chars`, `--asset-batch-size` и `--cve-batch-size`. Endpoint ограничен localhost. Ollama должна быть запущена локально, а модель загружена (`ollama pull qwen3:30b`). Команда экспортирует структурированный JSON, имеет строгую проверку результата, пишет файл с правами `0600`, а при ошибке запроса или формата оставляет для затронутых пар статус `UNKNOWN`.
 
+### Отчёт с прогрессом
+
+Для повторного использования уже существующего экспорта запустите отдельную оболочку анализа и Markdown-отчёта:
+
+```sh
+.venv/bin/python scripts/run_cve_report.py \
+  --input /path/to/cve-matching.json \
+  --cves /path/to/cves.json \
+  --json-output ./out/cve-analysis.json \
+  --report ./out/cve-analysis.md
+```
+
+Если входы лежат в стандартных местах, параметры можно опустить: по умолчанию используются `out/cve-matching.json` и `cves.json`, результаты сохраняются в `out/cve-analysis.json` и `out/cve-analysis.md`. Например, чтобы проанализировать ранее подготовленный TKП-only snapshot без повторного импорта:
+
+```sh
+.venv/bin/python scripts/run_cve_report.py \
+  --input /private/tmp/software-inventory-20261022/cve-matching-tkp.json \
+  --cves ~/Yandex.Disk.localized/work/cves.json \
+  --json-output /private/tmp/software-inventory-20261022/cve-analysis-tkp.json \
+  --report /private/tmp/software-inventory-20261022/cve-analysis-tkp.md
+```
+
+Оболочка показывает этапы, результаты и время выполнения; анализатор выводит прогресс по пакетам и запросам к Ollama. Примерная ETA рассчитывается по уже завершённым запросам и может меняться при различной сложности ответов. При частичных ошибках Markdown всё равно создаётся с разделом ошибок, но процесс завершается ненулевым кодом. Файлы отчётов создаются с правами `0600`. Это не обновляет `inventory.json` и не запускает коллекторы.
+
 Данные сериализуются только из полей идентификатора актива, названия, версии, производителя и PURL/CPE; evidence из инвентаря и идентификаторы инфраструктуры модели не передаются. Удаляйте или обезличивайте чувствительные названия пакетов и CVE-описания до анализа. Выход содержит имена входных файлов, идентификатор модели и evidence. Модель может вернуть только `AFFECTED` или `UNKNOWN`. `NOT_AFFECTED` выдаётся только детерминированно, когда входные CVE явно содержат границы версий. Оценка LLM является предварительной и требует проверки специалистом.
 
 ## Дополнительный сбор через Teleport
