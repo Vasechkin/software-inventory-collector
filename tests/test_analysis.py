@@ -112,6 +112,30 @@ class AnalysisTests(unittest.TestCase):
         ]
         self.assertEqual(_relevant_software(rows, [{"vendor": "Plex", "product": "Plex Media Server"}]), [rows[1]])
 
+    def test_product_matching_normalizes_punctuation_and_known_aliases(self):
+        rows = [
+            {"asset_id": "a", "name": "nodejs 22.1.0", "vendor": "OpenJS"},
+            {"asset_id": "a", "name": "PHP8.3-fpm"},
+            {"asset_id": "a", "name": "unrelated"},
+        ]
+        cves = [
+            {"vendor": "OpenJS Foundation", "product": "Node.js"},
+            {"vendor": "PHP", "product": "PHP"},
+        ]
+        self.assertEqual(_relevant_software(rows, cves), rows[:2])
+
+    def test_product_matching_does_not_match_vendor_alone_or_conflicting_vendor(self):
+        rows = [
+            {"asset_id": "a", "name": "Oracle Database", "vendor": "Oracle"},
+            {"asset_id": "a", "name": "Example Product", "vendor": "Different Vendor"},
+        ]
+        cve = {"vendor": "Oracle", "product": "Oracle Access Manager"}
+        self.assertEqual(_relevant_software(rows, [cve]), [])
+
+    def test_product_alias_matches_abbreviated_identifier(self):
+        row = {"asset_id": "a", "name": "oam-server"}
+        self.assertEqual(_relevant_software([row], [{"vendor": "Oracle", "product": "Oracle Access Manager"}]), [row])
+
     def test_markdown_report_summarizes_statuses_and_is_private(self):
         data = {"model": "qwen3:30b", "results": [
             {"asset_id": "asset-1", "cve_id": "CVE-1", "status": "AFFECTED",

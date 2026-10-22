@@ -14,7 +14,12 @@ from typing import Any
 
 _STATUSES = {"AFFECTED", "NOT_AFFECTED", "UNKNOWN"}
 _VERSION = re.compile(r"\d+(?:\.\d+)+(?:[-+~._a-zA-Z0-9]*)?")
-_GENERIC_PRODUCT_TOKENS = {"access", "console", "edition", "manager", "pro", "server", "software", "suite", "system", "series"}
+_GENERIC_PRODUCT_TOKENS = {"access", "cd", "console", "edition", "manager", "media", "pro", "server", "software", "suite", "system", "series"}
+_TOKEN_ALIASES = {"nodejs": "node", "node": "node"}
+_PRODUCT_ALIASES = {
+    "oracleaccessmanager": {"oam"},
+    "oracleaccessmanageroam": {"oam"},
+}
 
 
 def _read_json(path: Path) -> Any:
@@ -81,27 +86,44 @@ def _make_prompt(pairs: list[tuple[str, dict[str, Any]]], software: list[dict[st
             json.dumps(context, ensure_ascii=True, separators=(",", ":")))
 
 
+def _normalized_tokens(value: Any) -> set[str]:
+    return {_TOKEN_ALIASES.get(token, token) for token in re.findall(r"[a-z]+|[0-9]+", str(value or "").casefold())}
+
+
+def _compact_identifier(value: Any) -> str:
+    return "".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+
 def _relevant_software(software: list[dict[str, Any]], cves: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep package rows whose tokenized identifiers overlap a specific CVE product."""
-    product_terms: set[str] = set()
-    vendor_terms: set[str] = set()
-    for cve in cves:
-        product = cve.get("product")
-        if isinstance(product, str):
-            product_terms.update(token.casefold() for token in re.findall(r"[A-Za-z0-9]+", product)
-                                 if len(token) >= 3 and token.casefold() not in _GENERIC_PRODUCT_TOKENS)
-        vendor = cve.get("vendor")
-        if isinstance(vendor, str):
-            vendor_terms.update(token.casefold() for token in re.findall(r"[A-Za-z0-9]+", vendor) if len(token) >= 3)
-    if not product_terms and not vendor_terms:
-        return software
+    """Select plausible products by normalized product identity, not vendor-only overlap."""
     matched = []
     for item in software:
-        package_words = {token.casefold() for key in ("name", "vendor", "purl", "cpe")
-                         for token in re.findall(r"[A-Za-z0-9]+", str(item.get(key) or ""))}
-        vendor_words = {token.casefold() for token in re.findall(r"[A-Za-z0-9]+", str(item.get("vendor") or ""))}
-        if (product_terms & package_words) or (vendor_terms & vendor_words):
+        identifiers = " ".join(str(item.get(key) or "") for key in ("name", "vendor", "purl", "cpe"))
+        package_tokens = _normalized_tokens(identifiers)
+        package_compact = _compact_identifier(identifiers)
+        inventory_vendor = _normalized_tokens(item.get("vendor"))
+        for cve in cves:
+            product = cve.get("product")
+            vendor = cve.get("vendor")
+            if not (isinstance(product, str) and product.strip()) and not (isinstance(vendor, str) and vendor.strip()):
+                matched.append(item)
+                break
+            if not isinstance(product, str) or not product.strip():
+                continue
+            vendor_tokens = _normalized_tokens(vendor)
+            product_tokens = _normalized_tokens(product) - _GENERIC_PRODUCT_TOKENS
+            distinctive_tokens = product_tokens - vendor_tokens
+            aliases = _PRODUCT_ALIASES.get(_compact_identifier(product), set())
+            compact_product = _compact_identifier(product)
+            product_match = bool(distinctive_tokens & package_tokens) or bool(aliases & package_tokens)
+            if not distinctive_tokens:
+                product_match = product_match or bool(compact_product and compact_product in package_compact)
+            if not product_match:
+                continue
+            if vendor_tokens and inventory_vendor and not (vendor_tokens & inventory_vendor):
+                continue
             matched.append(item)
+            break
     return matched
 
 
