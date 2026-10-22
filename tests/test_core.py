@@ -2,9 +2,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from software_inventory.core import cve_export, normalize
-from software_inventory.teleport import load_targets
+from software_inventory.teleport import collect, load_targets
 
 
 class InventoryTests(unittest.TestCase):
@@ -27,6 +28,29 @@ class InventoryTests(unittest.TestCase):
             source.write_text("host,profile,enabled\nhost,arbitrary,true\n")
             with self.assertRaises(ValueError):
                 load_targets(source)
+
+    def test_targets_keep_teleport_proxy_and_remote_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "targets.csv"
+            source.write_text("host,profile,enabled,proxy,login\nnode.example,linux,true,proxy.example,teleport-user\n")
+            targets = load_targets(source)
+        self.assertEqual(targets[0]["proxy"], "proxy.example")
+        self.assertEqual(targets[0]["login"], "teleport-user")
+
+    @patch("software_inventory.teleport.subprocess.run")
+    @patch("software_inventory.teleport.shutil.which", return_value="/usr/bin/tsh")
+    def test_collect_passes_proxy_and_remote_login_to_tsh(self, which, run):
+        run.return_value.returncode = 0
+        run.return_value.stdout = "pkg\t1.0\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            targets = root / "targets.csv"
+            targets.write_text("host,profile,enabled,proxy,login\nnode.example,linux,true,proxy.example,teleport-user\n")
+            collect(targets, root / "output")
+        arguments = run.call_args.args[0]
+        self.assertIn("--proxy=proxy.example", arguments)
+        self.assertIn("--login=teleport-user", arguments)
+        self.assertIn("node.example", arguments)
 
 
 if __name__ == "__main__":

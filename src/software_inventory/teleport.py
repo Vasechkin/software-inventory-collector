@@ -27,7 +27,8 @@ def load_targets(path: Path) -> list[dict[str, str]]:
         profile = (row.get("profile") or "linux").strip().lower()
         if not host or profile not in {"linux", "windows-powershell"}:
             raise ValueError("each enabled target needs host and profile linux or windows-powershell")
-        targets.append({"host": host, "profile": profile, "cluster": (row.get("cluster") or "").strip()})
+        targets.append({"host": host, "profile": profile, "cluster": (row.get("cluster") or "").strip(),
+                        "proxy": (row.get("proxy") or "").strip(), "login": (row.get("login") or "").strip()})
     return targets
 
 
@@ -41,6 +42,10 @@ def collect(targets_file: Path, output: Path, timeout: int = 90) -> int:
     for target in targets:
         command = LINUX_COMMAND if target["profile"] == "linux" else WINDOWS_COMMAND
         args = ["tsh", "ssh"]
+        if target["proxy"]:
+            args.append(f"--proxy={target['proxy']}")
+        if target["login"]:
+            args.append(f"--login={target['login']}")
         if target["cluster"]:
             args.append(f"--cluster={target['cluster']}")
         args.extend([target["host"], command])
