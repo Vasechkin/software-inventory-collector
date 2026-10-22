@@ -3,16 +3,20 @@ from __future__ import annotations
 
 import argparse
 import collections
+import json
+import os
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from software_inventory.report import read_analysis, write_markdown
-
-
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from software_inventory.core import cve_export
+from software_inventory.report import read_analysis, write_markdown
 
 
 def _root_path(value: str) -> Path:
@@ -29,10 +33,81 @@ def _elapsed(seconds: float) -> str:
     return f"{minutes} мин {remainder:02d} сек"
 
 
+def _write_private_json(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+
+
+def _resolve_inventory_export(requested: Path, was_explicit: bool, collector_inputs: list[Path],
+                              inventory_output: Path, executable: Path) -> Path:
+    if requested.is_symlink():
+        raise ValueError(f"символическая ссылка CVE-экспорта не разрешена: {requested}")
+    if requested.is_file() and not requested.is_symlink():
+        return requested
+
+    if not was_explicit:
+        existing_exports = [ROOT / "cve-matching.json"]
+        for candidate in existing_exports:
+            if candidate.is_file() and not candidate.is_symlink():
+                print(f"[Данные] {requested} отсутствует; использую существующий экспорт {candidate}.", flush=True)
+                return candidate
+
+    existing_inventories = [ROOT / "out/inventory.json", ROOT / "inventory.json"]
+    inventory_path = next((path for path in existing_inventories
+                           if path.is_file() and not path.is_symlink()), None)
+    if inventory_path is not None:
+        try:
+            inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"не удалось прочитать существующую инвентаризацию {inventory_path}: {error}") from error
+        if not isinstance(inventory, dict) or not isinstance(inventory.get("software"), list):
+            raise ValueError(f"{inventory_path} не содержит нормализованный список software")
+        if not isinstance(inventory.get("generated_at"), str):
+            raise ValueError(f"{inventory_path} не содержит generated_at; это не нормализованная инвентаризация")
+        print(f"[Данные] CVE-экспорт отсутствует; формирую его из имеющегося {inventory_path} без пересбора.", flush=True)
+        _write_private_json(requested, cve_export(inventory))
+        return requested
+
+    if collector_inputs:
+        if inventory_output.is_symlink():
+            raise ValueError(f"символическая ссылка inventory-output не разрешена: {inventory_output}")
+        if requested == inventory_output:
+            raise ValueError("CVE-экспорт и inventory-output должны указывать на разные файлы")
+        for path in collector_inputs:
+            if not path.exists():
+                raise ValueError(f"не найден источник коллектора: {path}")
+            if path.is_symlink():
+                raise ValueError(f"символическая ссылка источника не разрешена: {path}")
+            if path == requested or path == inventory_output:
+                raise ValueError(f"выходной файл не должен совпадать с источником: {path}")
+        command = [str(executable), "import", *(str(path) for path in collector_inputs),
+                   "--output", str(inventory_output), "--cve-output", str(requested)]
+        print("[Коллектор] Запускаю импорт указанных результатов для создания CVE-экспорта.", flush=True)
+        completed = subprocess.run(command, cwd=ROOT, check=False)
+        if completed.returncode:
+            raise ValueError(f"импорт результатов коллекторов завершился с кодом {completed.returncode}")
+        if requested.is_file():
+            return requested
+        raise ValueError("импорт завершился, но CVE-экспорт не появился")
+
+    raise ValueError(
+        f"не найден CVE-экспорт {requested} и нет нормализованной инвентаризации. "
+        "Укажите существующие результаты коллекторов через --collector-input PATH "
+        "(можно повторять параметр) либо создайте экспорт командой software-inventory import."
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Анализ CVE через локальную Ollama и Markdown-отчёт")
-    parser.add_argument("--input", default="out/cve-matching.json", help="существующий экспорт для CVE")
-    parser.add_argument("--cves", default="cves.json", help="JSON с CVE")
+    parser.add_argument("--input", help="CVE-экспорт; по умолчанию out/cve-matching.json, при отсутствии ищет/создаёт из имеющейся инвентаризации")
+    parser.add_argument("--cves", help="JSON с CVE; по умолчанию cves.json в проекте или родительском каталоге")
+    parser.add_argument("--collector-input", action="append", default=[], metavar="PATH",
+                        help="результат существующего коллектора для импорта, если нет ни CVE-экспорта, ни inventory.json; можно повторять")
+    parser.add_argument("--inventory-output", default="out/inventory.json",
+                        help="куда записать нормализованный результат при импорте --collector-input")
     parser.add_argument("--json-output", default="out/cve-analysis.json", help="путь результата анализа")
     parser.add_argument("--report", default="out/cve-analysis.md", help="путь человекочитаемого Markdown-отчёта")
     parser.add_argument("--model", default="qwen3:30b")
@@ -44,15 +119,22 @@ def main() -> int:
     parser.add_argument("--cve-batch-size", type=int, default=10)
     args = parser.parse_args()
 
-    input_path = _root_path(args.input)
-    cves_path = _root_path(args.cves)
+    input_was_explicit = args.input is not None
+    input_path = _root_path(args.input or "out/cve-matching.json")
+    cves_path = _root_path(args.cves or "cves.json")
     json_path = _root_path(args.json_output)
     report_path = _root_path(args.report)
-    for path in (input_path, cves_path):
-        if not path.is_file():
-            parser.error(f"не найден входной файл: {path}")
-    if input_path.is_symlink() or cves_path.is_symlink():
-        parser.error("входные символические ссылки не разрешены")
+    inventory_output = _root_path(args.inventory_output)
+    collector_inputs = [_root_path(value) for value in args.collector_input]
+    if not args.cves and not cves_path.is_file():
+        parent_cves = ROOT.parent / "cves.json"
+        if parent_cves.is_file():
+            cves_path = parent_cves
+            print(f"[Данные] Использую список CVE: {cves_path}.", flush=True)
+    if not cves_path.is_file():
+        parser.error(f"не найден файл CVE: {cves_path}")
+    if cves_path.is_symlink():
+        parser.error("символическая ссылка файла CVE не разрешена")
 
     executable = ROOT / ".venv/bin/software-inventory"
     if not executable.is_file():
@@ -60,6 +142,12 @@ def main() -> int:
         if not found:
             parser.error("не найден software-inventory; установите проект в .venv или PATH")
         executable = Path(found)
+
+    try:
+        input_path = _resolve_inventory_export(input_path, input_was_explicit,
+                                               collector_inputs, inventory_output, executable)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
 
     command = [
         str(executable), "analyze-cve", "--input", str(input_path), "--cves", str(cves_path),

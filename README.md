@@ -49,7 +49,16 @@ software-inventory analyze-cve --input ./out/cve-matching.json --cves ./cves.jso
   --report ./out/cve-analysis.md
 ```
 
-Если входы лежат в стандартных местах, параметры можно опустить: по умолчанию используются `out/cve-matching.json` и `cves.json`, результаты сохраняются в `out/cve-analysis.json` и `out/cve-analysis.md`. Например, чтобы проанализировать ранее подготовленный TKП-only snapshot без повторного импорта:
+Если входы лежат в стандартных местах, параметры можно опустить: по умолчанию используются `out/cve-matching.json` и `cves.json` в проекте (для CVE также проверяется родительский каталог), результаты сохраняются в `out/cve-analysis.json` и `out/cve-analysis.md`. Если CVE-экспорт отсутствует, скрипт сначала использует существующий корневой `cve-matching.json`, затем формирует экспорт из `out/inventory.json` или `inventory.json`, не запуская новый сбор. Если нет и нормализованной инвентаризации, можно передать результаты существующих коллекторов параметром `--collector-input` (повторять для каждого источника); скрипт запустит команду импорта, которая создаёт inventory и CVE-экспорт:
+
+```sh
+.venv/bin/python scripts/run_cve_report.py \
+  --collector-input /path/to/vm-collector/run \
+  --collector-input /path/to/openstack-collector/run \
+  --cves ./cves.json
+```
+
+Без существующего экспорта, нормализованной инвентаризации или заданных `--collector-input` скрипт завершится с объяснением, какие данные ему нужны; он не угадывает расположение коллекций и не запускает удалённый Teleport-сбор автоматически. Например, чтобы проанализировать ранее подготовленный TKП-only snapshot без повторного импорта:
 
 ```sh
 .venv/bin/python scripts/run_cve_report.py \
