@@ -1,0 +1,7 @@
+{
+  "generated": "2026-10-20T10:00:00+00:00",
+  "hosts": [{"site": "EXAMPLE", "host": "app.example.invalid", "success": true}],
+  "entities": {
+    "installed_packages": [{"collector_host": "app.example.invalid", "items": ["openssl\t3.0.2-0ubuntu1", "curl\t7.81.0"]}]
+  }
+}

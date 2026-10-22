@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+out/
+teleport-run/
+inventory.json
+cve-matching.json
+targets.private.csv

@@ -1,0 +1,2 @@
+site,host,profile,enabled,cluster
+EXAMPLE,host.example.invalid,linux,false,
