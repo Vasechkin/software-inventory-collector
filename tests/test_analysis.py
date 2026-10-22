@@ -63,6 +63,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(len(urlopen.call_args_list), 1)
         self.assertEqual({row["cve_id"]: row["status"] for row in result["results"]},
                          {"CVE-1": "AFFECTED", "CVE-2": "UNKNOWN"})
+        self.assertEqual(result["results"][0]["software"], [{"name": "pkg", "version": "1.0.0", "vendor": None}])
         self.assertIn("[CVE] Прогресс", progress.getvalue())
         self.assertIn("[Ollama] Запрос завершён", progress.getvalue())
 
@@ -105,6 +106,24 @@ class AnalysisTests(unittest.TestCase):
         urlopen.assert_not_called()
         self.assertEqual(result["results"][0]["status"], "UNKNOWN")
 
+    @patch("software_inventory.analysis.urllib.request.urlopen")
+    def test_analysis_resolves_vm_name_from_sibling_inventory(self, urlopen):
+        urlopen.return_value = Response({"results": [{"asset_id": "asset-hash", "cve_id": "CVE-1",
+                                                        "status": "UNKNOWN", "rationale": "verify", "evidence": []}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cve-matching.json").write_text(json.dumps({"software": [
+                {"asset_id": "asset-hash", "name": "PHP", "version": "8.3.35"}
+            ]}))
+            (root / "inventory.json").write_text(json.dumps({"assets": [
+                {"asset_id": "asset-hash", "hostname": "php-vm-01"}
+            ]}))
+            (root / "cves.json").write_text(json.dumps({"cves": [{"id": "CVE-1", "product": "PHP"}]}))
+            output = root / "result.json"
+            analyze(root / "cve-matching.json", root / "cves.json", output)
+            result = json.loads(output.read_text())
+        self.assertEqual(result["results"][0]["asset_name"], "php-vm-01")
+
     def test_product_match_requires_exact_specific_token(self):
         rows = [
             {"asset_id": "a", "name": "Complex Server Pro"},
@@ -138,19 +157,62 @@ class AnalysisTests(unittest.TestCase):
 
     def test_markdown_report_summarizes_statuses_and_is_private(self):
         data = {"model": "qwen3:30b", "results": [
-            {"asset_id": "asset-1", "cve_id": "CVE-1", "status": "AFFECTED",
+            {"asset_id": "asset-1", "asset_name": "web-vm", "cve_id": "CVE-1", "status": "AFFECTED",
+             "cve_product": "PHP", "fixed_version": "8.3.36",
+             "software": [{"name": "PHP CLI", "version": "8.3.35", "vendor": "PHP Group"}],
              "rationale": "possible match", "evidence": ["PHP 8.3"]},
-            {"asset_id": "asset-2", "cve_id": "CVE-1", "status": "UNKNOWN",
+            {"asset_id": "asset-2", "asset_name": "proxy-vm", "cve_id": "CVE-1", "status": "UNKNOWN",
+             "software": [{"name": "nginx", "version": "1.24.0"}],
              "rationale": "needs verification", "evidence": []},
         ], "errors": []}
         markdown = render_markdown(data)
         self.assertIn("`AFFECTED` — 1", markdown)
         self.assertIn("`UNKNOWN` — 1", markdown)
         self.assertIn("CVE-1", markdown)
+        self.assertIn("PHP CLI", markdown)
+        self.assertIn("`8.3.35`", markdown)
+        self.assertIn("`8.3.36`", markdown)
+        self.assertIn("ВМ **web-vm**", markdown)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.md"
             write_markdown(data, path)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_markdown_uses_vm_name_and_omits_unmatched_pairs(self):
+        markdown = render_markdown({"results": [
+            {"asset_id": "hash-1", "asset_name": "payments-vm", "cve_id": "CVE-1", "status": "UNKNOWN",
+             "software": [{"name": "OpenSSL", "version": "3.0.2"}], "rationale": "verify"},
+            {"asset_id": "hash-2", "cve_id": "CVE-2", "status": "UNKNOWN", "software": [],
+             "rationale": "not matched"},
+        ]})
+        self.assertIn("ВМ **payments-vm**", markdown)
+        self.assertIn("**OpenSSL** `3.0.2`", markdown)
+        self.assertNotIn("hash-1", markdown)
+        self.assertNotIn("hash-2", markdown)
+        self.assertNotIn("не сопоставлено", markdown)
+
+    @patch("software_inventory.analysis.urllib.request.urlopen")
+    def test_juniper_cve_is_not_reported_without_juniper_inventory(self, urlopen):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "inventory.json").write_text(json.dumps({"software": [
+                {"asset_id": "app", "name": "nginx", "version": "1.24.0"}
+            ], "assets": [{"asset_id": "app", "hostname": "app-vm"}]}))
+            (root / "cves.json").write_text(json.dumps({"cves": [
+                {"id": "CVE-JUNIPER", "vendor": "Juniper Networks", "product": "Junos OS"}
+            ]}))
+            output = root / "result.json"
+            analyze(root / "inventory.json", root / "cves.json", output)
+            result = json.loads(output.read_text())
+        urlopen.assert_not_called()
+        markdown = render_markdown(result)
+        self.assertNotIn("CVE-JUNIPER", markdown)
+
+    def test_generic_os_package_does_not_match_junos_os(self):
+        rows = [{"asset_id": "app", "name": "os-prober", "version": "1.79"}]
+        self.assertEqual(_relevant_software(rows, [
+            {"vendor": "Juniper Networks", "product": "Junos OS MX Series"}
+        ]), [])
 
     @patch("software_inventory.analysis.urllib.request.urlopen")
     def test_invalid_model_output_becomes_unknown(self, urlopen):

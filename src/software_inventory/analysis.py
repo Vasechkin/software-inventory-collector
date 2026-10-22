@@ -14,7 +14,7 @@ from typing import Any
 
 _STATUSES = {"AFFECTED", "NOT_AFFECTED", "UNKNOWN"}
 _VERSION = re.compile(r"\d+(?:\.\d+)+(?:[-+~._a-zA-Z0-9]*)?")
-_GENERIC_PRODUCT_TOKENS = {"access", "cd", "console", "edition", "manager", "media", "pro", "server", "software", "suite", "system", "series"}
+_GENERIC_PRODUCT_TOKENS = {"access", "cd", "console", "edition", "manager", "media", "os", "pro", "server", "software", "suite", "system", "series"}
 _TOKEN_ALIASES = {"nodejs": "node", "node": "node"}
 _PRODUCT_ALIASES = {
     "oracleaccessmanager": {"oam"},
@@ -125,6 +125,10 @@ def _relevant_software(software: list[dict[str, Any]], cves: list[dict[str, Any]
             matched.append(item)
             break
     return matched
+
+
+def _software_details(software: list[dict[str, Any]]) -> list[dict[str, str | None]]:
+    return [{key: item.get(key) for key in ("name", "version", "vendor")} for item in software]
 
 
 def _request(endpoint: str, model: str, prompt: str, timeout: int, retries: int) -> Any:
@@ -241,6 +245,15 @@ def analyze(input_path: Path, cves_path: Path, output_path: Path, model: str = "
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     assets = sorted({item.get("asset_id") for item in software if isinstance(item, dict) and isinstance(item.get("asset_id"), str)})
+    asset_names = {item.get("asset_id"): item.get("hostname") or item.get("name")
+                   for item in inventory.get("assets", []) if isinstance(item, dict) and item.get("asset_id")}
+    if not asset_names:
+        sibling_inventory = input_path.with_name("inventory.json")
+        if sibling_inventory != input_path and sibling_inventory.is_file() and not sibling_inventory.is_symlink():
+            companion = _read_json(sibling_inventory)
+            companion_assets = companion.get("assets", []) if isinstance(companion, dict) else []
+            asset_names = {item.get("asset_id"): item.get("hostname") or item.get("name")
+                           for item in companion_assets if isinstance(item, dict) and item.get("asset_id")}
     clean_software = [{key: item.get(key) for key in ("asset_id", "name", "version", "vendor", "purl", "cpe")}
                       for item in software if isinstance(item, dict)]
     clean_cves = [{key: cve.get(key) for key in ("id", "description", "vendor", "product", "introduced", "fixed")}
@@ -261,10 +274,13 @@ def analyze(input_path: Path, cves_path: Path, output_path: Path, model: str = "
                   f"всего проверок {total_pairs}.", file=sys.stderr, flush=True)
             scoped_assets = [item for item in clean_software if item["asset_id"] in asset_batch]
             deterministic: dict[tuple[str, str], str] = {}
+            software_by_pair: dict[tuple[str, str], list[dict[str, str | None]]] = {}
             for asset_id in asset_batch:
                 for cve in cve_batch:
                     cve_id = str(cve.get("id", ""))
-                    matches = [item for item in scoped_assets if item["asset_id"] == asset_id]
+                    asset_software = [item for item in scoped_assets if item["asset_id"] == asset_id]
+                    matches = _relevant_software(asset_software, [cve])
+                    software_by_pair[(asset_id, cve_id)] = _software_details(matches)
                     statuses = {_range_status(item.get("version"), cve) for item in matches}
                     statuses.discard(None)
                     if statuses == {"AFFECTED"}:
@@ -284,7 +300,8 @@ def analyze(input_path: Path, cves_path: Path, output_path: Path, model: str = "
                     else:
                         results.append({"asset_id": asset_id, "cve_id": cve_id, "status": "UNKNOWN",
                                         "rationale": "No inventory package matched the supplied CVE vendor/product identifiers",
-                                        "evidence": []})
+                                        "evidence": [], "software": [], "cve_product": cve.get("product"),
+                                        "cve_vendor": cve.get("vendor"), "fixed_version": cve.get("fixed")})
             pair_batches: list[list[tuple[str, dict[str, Any]]]] = []
             current: list[tuple[str, dict[str, Any]]] = []
             for pair in pending:
@@ -309,7 +326,8 @@ def analyze(input_path: Path, cves_path: Path, output_path: Path, model: str = "
                     errors.append({"stage": "context", "error": "single asset/CVE metadata exceeds configured character limit"})
                     for asset_id, cve_id in expected:
                         results.append({"asset_id": asset_id, "cve_id": cve_id, "status": "UNKNOWN",
-                                        "rationale": "Single asset/CVE metadata exceeds configured character limit", "evidence": []})
+                                        "rationale": "Single asset/CVE metadata exceeds configured character limit", "evidence": [],
+                                        "software": software_by_pair.get((asset_id, cve_id), [])})
                     continue
                 request_started: float | None = None
                 try:
@@ -321,12 +339,17 @@ def analyze(input_path: Path, cves_path: Path, output_path: Path, model: str = "
                         eta_seconds = average_request_time * (remaining_requests + average_requests_per_window * future_windows)
                         eta_text = f"; ориентировочная ETA: {_duration(eta_seconds)}"
                     else:
-                        eta_text = "; ETA появится после первых запросов"
+                        eta_text = ""
                     print(f"[Ollama] Запрос {request_number}/{len(pair_batches)} в пакете, "
                           f"пар: {len(expected)}{eta_text}.", file=sys.stderr, flush=True)
                     request_started = time.monotonic()
                     model_results = _validate(_request(endpoint, model, prompt, timeout, retries), expected)
-                    results.extend(model_results)
+                    cve_by_id = {str(cve.get("id", "")): cve for _, cve in pair_batch}
+                    results.extend({**row, "software": software_by_pair.get((row["asset_id"], row["cve_id"]), []),
+                                    "cve_product": cve_by_id[row["cve_id"]].get("product"),
+                                    "cve_vendor": cve_by_id[row["cve_id"]].get("vendor"),
+                                    "fixed_version": cve_by_id[row["cve_id"]].get("fixed")}
+                                   for row in model_results)
                     request_elapsed = time.monotonic() - request_started
                     request_seconds.append(request_elapsed)
                     completed_requests += 1
@@ -337,14 +360,23 @@ def analyze(input_path: Path, cves_path: Path, output_path: Path, model: str = "
                         request_seconds.append(request_elapsed)
                         completed_requests += 1
                     errors.append({"stage": "ollama", "error": str(error)[:200]})
+                    cve_by_id = {str(cve.get("id", "")): cve for _, cve in pair_batch}
                     results.extend({"asset_id": asset_id, "cve_id": cve_id, "status": "UNKNOWN",
-                                    "rationale": "Analysis failed validation or request", "evidence": []}
+                                    "rationale": "Analysis failed validation or request", "evidence": [],
+                                    "software": software_by_pair.get((asset_id, cve_id), []),
+                                    "cve_product": cve_by_id[cve_id].get("product"),
+                                    "cve_vendor": cve_by_id[cve_id].get("vendor"),
+                                    "fixed_version": cve_by_id[cve_id].get("fixed")}
                                    for asset_id, cve_id in expected)
                     print(f"[Ollama] Ошибка запроса; для {len(expected)} пар записан UNKNOWN: {str(error)[:160]}.",
                           file=sys.stderr, flush=True)
             for (asset_id, cve_id), status in deterministic.items():
+                cve = next(item for item in cve_batch if str(item.get("id", "")) == cve_id)
                 results.append({"asset_id": asset_id, "cve_id": cve_id, "status": status,
-                                "rationale": "Explicit version bounds in supplied CVE data", "evidence": ["version-range"]})
+                                "rationale": "Explicit version bounds in supplied CVE data", "evidence": ["version-range"],
+                                "software": software_by_pair.get((asset_id, cve_id), []),
+                                "cve_product": cve.get("product"), "cve_vendor": cve.get("vendor"),
+                                "fixed_version": cve.get("fixed")})
             completed_pairs += len(asset_batch) * len(cve_batch)
             completed_windows += 1
             percentage = 100 * completed_pairs / total_pairs if total_pairs else 100
@@ -355,9 +387,11 @@ def analyze(input_path: Path, cves_path: Path, output_path: Path, model: str = "
                 eta = _duration(avg_request_time * avg_window_requests * (total_windows - completed_windows))
                 eta_suffix = f"; ориентировочная ETA: {eta}"
             else:
-                eta_suffix = "; ETA недоступна — пока не было успешных запросов к модели"
+                eta_suffix = ""
             print(f"[CVE] Прогресс {completed_pairs}/{total_pairs} ({percentage:.1f}%), "
                   f"прошло {_duration(elapsed)}{eta_suffix}.", file=sys.stderr, flush=True)
+    for row in results:
+        row["asset_name"] = asset_names.get(row["asset_id"])
     output = {"schema_version": 1, "model": model, "endpoint": endpoint, "results": results, "errors": errors,
               "provenance": {"inventory": input_path.name, "cves": cves_path.name, "analysis": "local-ollama"}}
     output_path.parent.mkdir(parents=True, exist_ok=True)

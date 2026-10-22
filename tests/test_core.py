@@ -20,7 +20,24 @@ class InventoryTests(unittest.TestCase):
         self.assertIsNone(result["software"][0]["purl"])
         self.assertIsNone(result["software"][0]["cpe"])
         self.assertEqual(len(result["software"][0]["evidence"]), 1)
-        self.assertEqual(len(cve_export(result)["software"]), 1)
+        exported = cve_export(result)
+        self.assertEqual(len(exported["software"]), 1)
+        self.assertEqual(exported["assets"][0]["hostname"], "app")
+
+    def test_imports_vm_collector_installed_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "inventory.json"
+            source.write_text(json.dumps({
+                "generated": "2026-10-20T10:00:00+00:00",
+                "hosts": [{"host": "app-01", "success": True}],
+                "entities": {"installed_packages": [{"collector_host": "app-01", "items": [
+                    "openssl\t3.0.2-0ubuntu1", "nginx\t1.24.0"
+                ]}]},
+            }))
+            result = normalize([source])
+        self.assertEqual({(item["name"], item["version"]) for item in result["software"]},
+                         {("openssl", "3.0.2-0ubuntu1"), ("nginx", "1.24.0")})
+        self.assertEqual(cve_export(result)["assets"][0]["hostname"], "app-01")
 
     def test_targets_reject_unknown_profile(self):
         with tempfile.TemporaryDirectory() as directory:

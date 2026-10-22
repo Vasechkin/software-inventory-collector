@@ -16,15 +16,45 @@ def _markdown_text(value: Any) -> str:
     return text
 
 
+def _software_label(row: dict[str, Any]) -> str:
+    software = row.get("software")
+    if not isinstance(software, list) or not software:
+        return ""
+    labels = []
+    for item in software:
+        if not isinstance(item, dict):
+            continue
+        name = _markdown_text(item.get("name") or "ПО без названия")
+        version = _markdown_text(item.get("version") or "версия не указана")
+        vendor = _markdown_text(item.get("vendor"))
+        label = f"**{name}** `{version}`"
+        if vendor:
+            label += f" ({vendor})"
+        labels.append(label)
+    return "; ".join(labels)
+
+
+def _result_line(row: dict[str, Any]) -> str:
+    cve_id = _markdown_text(row.get("cve_id") or "CVE не указан")
+    product = _markdown_text(row.get("cve_product") or "продукт не указан в CVE")
+    asset_name = _markdown_text(row.get("asset_name") or "имя виртуальной машины не указано")
+    fixed = row.get("fixed_version")
+    update = f"; исправленная версия: `{_markdown_text(fixed)}`" if fixed else ""
+    return (f"- `{cve_id}` — {product}; ВМ **{asset_name}**; установлено: {_software_label(row)}"
+            f"{update}; {_markdown_text(row.get('rationale') or 'обоснование не указано')}")
+
+
 def render_markdown(data: dict[str, Any]) -> str:
-    results = data.get("results", [])
+    results = [row for row in data.get("results", [])
+               if isinstance(row.get("software"), list)
+               and any(isinstance(item, dict) and item.get("name") for item in row["software"])]
     counts = collections.Counter(row.get("status", "UNKNOWN") for row in results)
     lines = [
         "# Предварительный отчёт по применимости CVE",
         "",
         f"Дата формирования: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"Модель: `{_markdown_text(data.get('model', 'не указана'))}`",
-        f"Всего пар «актив — CVE»: {len(results)}",
+        f"Всего обнаруженных пар «ПО — CVE»: {len(results)}",
         "",
         "## Сводка",
         "",
@@ -32,39 +62,17 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"- `UNKNOWN` — {counts.get('UNKNOWN', 0)}",
         f"- `NOT_AFFECTED` — {counts.get('NOT_AFFECTED', 0)} (только при явных границах версий)",
         "",
-        "## Возможная применимость",
-        "",
     ]
-
-    affected = sorted((row for row in results if row.get("status") == "AFFECTED"),
-                      key=lambda row: (row.get("cve_id", ""), row.get("asset_id", "")))
-    if not affected:
-        lines.append("Модель не отметила пар со статусом `AFFECTED`.")
-    for row in affected:
-        lines.extend([
-            f"### `{_markdown_text(row.get('cve_id'))}` — актив `{_markdown_text(row.get('asset_id'))}`",
-            "",
-            _markdown_text(row.get("rationale", "Обоснование не указано.")),
-        ])
-        evidence = row.get("evidence") or []
-        if evidence:
-            lines.extend(["", "Свидетельства: " + "; ".join(_markdown_text(item) for item in evidence)])
+    for title, status in (("Возможная применимость", "AFFECTED"),
+                          ("Требуют верификации", "UNKNOWN"),
+                          ("Не затронуты по заданным границам версий", "NOT_AFFECTED")):
+        selected = sorted((row for row in results if row.get("status") == status),
+                          key=lambda row: (row.get("cve_id", ""), row.get("asset_id", "")))
+        lines.extend([f"## {title}", ""])
+        lines.extend(_result_line(row) for row in selected)
+        if not selected:
+            lines.append("Записей нет.")
         lines.append("")
-
-    unknown = [row for row in results if row.get("status") == "UNKNOWN"]
-    lines.extend(["## Требуют верификации", ""])
-    if not unknown:
-        lines.append("Пар со статусом `UNKNOWN` нет.")
-    else:
-        by_cve: dict[str, list[str]] = collections.defaultdict(list)
-        for row in unknown:
-            by_cve[str(row.get("cve_id", "не указан"))].append(str(row.get("asset_id", "не указан")))
-        for cve_id, asset_ids in sorted(by_cve.items()):
-            shown = sorted(set(asset_ids))
-            sample = ", ".join(f"`{_markdown_text(asset_id)}`" for asset_id in shown[:20])
-            rest = len(shown) - min(20, len(shown))
-            suffix = f" и ещё {rest}" if rest else ""
-            lines.append(f"- `{_markdown_text(cve_id)}` — {len(asset_ids)} пар; активы: {sample}{suffix}")
 
     errors = data.get("errors", [])
     if errors:
@@ -74,7 +82,8 @@ def render_markdown(data: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "> Это предварительная оценка локальной LLM, а не подтверждение уязвимости. "
+        "> Включены только записи ПО, реально обнаруженные в инвентаризации. "
+        "Это предварительная оценка локальной LLM, а не подтверждение уязвимости. "
         "`UNKNOWN` не означает отсутствие уязвимости; результаты нужно сверять с продуктом, "
         "версией и официальным бюллетенем.",
         "",

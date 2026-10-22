@@ -191,7 +191,10 @@ def normalize(paths: Iterable[Path], stale_days: int = 30) -> dict[str, Any]:
 
 
 def cve_export(inventory: dict[str, Any]) -> dict[str, Any]:
-    return {"schema_version": 1, "generated_at": inventory["generated_at"], "software": [
-        {key: item.get(key) for key in ("asset_id", "name", "version", "vendor", "purl", "cpe", "identification", "confidence", "evidence")}
-        for item in inventory["software"]]}
+    return {"schema_version": 1, "generated_at": inventory["generated_at"],
+            "assets": [{key: item.get(key) for key in ("asset_id", "hostname")}
+                       for item in inventory.get("assets", [])],
+            "software": [
+                {key: item.get(key) for key in ("asset_id", "name", "version", "vendor", "purl", "cpe", "identification", "confidence", "evidence")}
+                for item in inventory["software"]]}
 
