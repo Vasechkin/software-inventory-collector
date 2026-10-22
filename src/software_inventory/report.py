@@ -34,14 +34,28 @@ def _software_label(row: dict[str, Any]) -> str:
     return "; ".join(labels)
 
 
-def _result_line(row: dict[str, Any]) -> str:
-    cve_id = _markdown_text(row.get("cve_id") or "CVE не указан")
-    product = _markdown_text(row.get("cve_product") or "продукт не указан в CVE")
-    asset_name = _markdown_text(row.get("asset_name") or "имя виртуальной машины не указано")
-    fixed = row.get("fixed_version")
-    update = f"; исправленная версия: `{_markdown_text(fixed)}`" if fixed else ""
-    return (f"- `{cve_id}` — {product}; ВМ **{asset_name}**; установлено: {_software_label(row)}"
-            f"{update}; {_markdown_text(row.get('rationale') or 'обоснование не указано')}")
+def _asset_sections(results: list[dict[str, Any]]) -> list[str]:
+    assets: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+    for row in results:
+        key = (str(row.get("asset_name") or row.get("asset_id") or "имя ВМ не указано"),
+               str(row.get("asset_id") or ""))
+        assets[key].append(row)
+    lines: list[str] = []
+    for (name, _), rows in sorted(assets.items(), key=lambda item: item[0]):
+        lines.extend([f"### ВМ **{_markdown_text(name)}**", ""])
+        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+        for row in rows:
+            software = _software_label(row)
+            fixed = str(row.get("fixed_version") or "")
+            product = str(row.get("cve_product") or "продукт не указан в CVE")
+            groups[(software, fixed, product)].append(row)
+        for (software, fixed, product), matching_rows in sorted(groups.items()):
+            cve_ids = ", ".join(f"`{_markdown_text(row.get('cve_id') or 'CVE не указан')}`"
+                                 for row in sorted(matching_rows, key=lambda item: item.get("cve_id", "")))
+            minimum = f"минимальная исправленная версия: `{_markdown_text(fixed)}`" if fixed else "минимальная исправленная версия не задана"
+            lines.append(f"- {cve_ids} ({_markdown_text(product)}): установлено {software}; {minimum}.")
+        lines.append("")
+    return lines
 
 
 def render_markdown(data: dict[str, Any]) -> str:
@@ -54,7 +68,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         "",
         f"Дата формирования: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         f"Модель: `{_markdown_text(data.get('model', 'не указана'))}`",
-        f"Всего обнаруженных пар «ПО — CVE»: {len(results)}",
+        f"ВМ с обнаруженным сопоставленным ПО: {len({(row.get('asset_name'), row.get('asset_id')) for row in results})}",
         "",
         "## Сводка",
         "",
@@ -69,7 +83,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         selected = sorted((row for row in results if row.get("status") == status),
                           key=lambda row: (row.get("cve_id", ""), row.get("asset_id", "")))
         lines.extend([f"## {title}", ""])
-        lines.extend(_result_line(row) for row in selected)
+        lines.extend(_asset_sections(selected))
         if not selected:
             lines.append("Записей нет.")
         lines.append("")

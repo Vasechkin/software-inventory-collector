@@ -191,6 +191,23 @@ class AnalysisTests(unittest.TestCase):
         self.assertNotIn("hash-2", markdown)
         self.assertNotIn("не сопоставлено", markdown)
 
+    def test_markdown_groups_cves_by_vm_and_shows_installed_and_fixed_versions(self):
+        markdown = render_markdown({"results": [
+            {"asset_id": "vm-1", "asset_name": "php-vm", "cve_id": "CVE-2026-109618",
+             "status": "AFFECTED", "cve_product": "PHP", "fixed_version": "8.3.36",
+             "software": [{"name": "PHP CLI", "version": "8.3.35"}]},
+            {"asset_id": "vm-1", "asset_name": "php-vm", "cve_id": "CVE-2026-109619",
+             "status": "AFFECTED", "cve_product": "PHP", "fixed_version": "8.3.36",
+             "software": [{"name": "PHP CLI", "version": "8.3.35"}]},
+        ]})
+        self.assertEqual(markdown.count("### ВМ **php-vm**"), 1)
+        self.assertIn("CVE-2026-109618", markdown)
+        self.assertIn("CVE-2026-109619", markdown)
+        self.assertIn("установлено **PHP CLI** `8.3.35`", markdown)
+        self.assertIn("минимальная исправленная версия: `8.3.36`", markdown)
+        self.assertEqual(markdown.count("минимальная исправленная версия: `8.3.36`"), 1)
+        self.assertIn("`CVE-2026-109618`, `CVE-2026-109619`", markdown)
+
     @patch("software_inventory.analysis.urllib.request.urlopen")
     def test_juniper_cve_is_not_reported_without_juniper_inventory(self, urlopen):
         with tempfile.TemporaryDirectory() as directory:
