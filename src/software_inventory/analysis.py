@@ -36,7 +36,7 @@ def _version_tuple(value: str) -> tuple[int, ...] | None:
 
 
 def _range_status(version: str | None, cve: dict[str, Any]) -> str | None:
-    """Only assert a version result when the CVE input provides explicit bounds."""
+    """Делать вывод о версии только при явно заданных границах в данных CVE."""
     if not version:
         return None
     actual = _version_tuple(version)
@@ -95,7 +95,7 @@ def _compact_identifier(value: Any) -> str:
 
 
 def _relevant_software(software: list[dict[str, Any]], cves: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Select plausible products by normalized product identity, not vendor-only overlap."""
+    """Выбирать подходящие продукты по нормализованному названию, а не только по поставщику."""
     matched = []
     for item in software:
         identifiers = " ".join(str(item.get(key) or "") for key in ("name", "vendor", "purl", "cpe"))
@@ -320,8 +320,8 @@ def analyze(input_path: Path, cves_path: Path, output_path: Path, model: str = "
             for request_number, pair_batch in enumerate(pair_batches, start=1):
                 expected = {(asset_id, str(cve.get("id", ""))) for asset_id, cve in pair_batch}
                 prompt = _make_prompt(pair_batch, scoped_assets, cve_batch)
-                # Limit model output size as well as input context size. Small batches
-                # avoid truncated JSON responses for large asset/CVE cross-products.
+                # Ограничиваем размер ответа и входного контекста. Небольшие блоки
+                # предотвращают усечение JSON при большом числе сочетаний активов и CVE.
                 if len(prompt) > max_context_chars:
                     errors.append({"stage": "context", "error": "single asset/CVE metadata exceeds configured character limit"})
                     for asset_id, cve_id in expected:
