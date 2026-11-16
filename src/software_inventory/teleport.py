@@ -49,6 +49,8 @@ def collect(targets_file: Path, output: Path, timeout: int = 90) -> int:
     if not shutil.which("tsh"):
         raise RuntimeError("tsh is not available in PATH")
     targets = load_targets(targets_file)
+    if not targets:
+        raise ValueError("Нет включённых целей для сбора ПО.")
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     output.chmod(0o700)
     results: list[dict[str, Any]] = []

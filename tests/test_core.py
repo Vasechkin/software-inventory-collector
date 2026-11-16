@@ -55,6 +55,15 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(targets[0]["proxy"], "proxy.example")
         self.assertEqual(targets[0]["login"], "teleport-user")
 
+    @patch("software_inventory.teleport.shutil.which", return_value="/usr/bin/tsh")
+    def test_no_enabled_targets_is_not_success(self, which):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            targets = root / 'targets.csv'
+            targets.write_text('host,profile,enabled\nnode,linux,false\n')
+            with self.assertRaisesRegex(ValueError, 'Нет включённых целей'):
+                collect(targets, root / 'output')
+
     def test_teleport_error_category_does_not_expose_raw_stderr(self):
         raw = 'authentication handshake failed: context deadline exceeded SECRET_VALUE'
         reason = failure_reason(raw)
