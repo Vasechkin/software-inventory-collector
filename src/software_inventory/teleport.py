@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,18 @@ def load_targets(path: Path) -> list[dict[str, str]]:
     return targets
 
 
+def failure_reason(stderr: str) -> str:
+    """Определить безопасную для журнала категорию без вывода содержимого ошибки."""
+    text = (stderr or '').lower()
+    if 'authentication handshake failed' in text and ('deadline exceeded' in text or 'timeout' in text):
+        return 'Тайм-аут защищённого соединения с Teleport.'
+    if 'certificate' in text and ('expired' in text or 'has expired' in text):
+        return 'Срок действия сертификата Teleport истёк.'
+    if 'access denied' in text or 'permission denied' in text:
+        return 'Доступ к цели Teleport отклонён.'
+    return 'Команда Teleport завершилась с ошибкой; подробности не включены в журнал.'
+
+
 def collect(targets_file: Path, output: Path, timeout: int = 90) -> int:
     if not shutil.which("tsh"):
         raise RuntimeError("tsh is not available in PATH")
@@ -49,9 +62,18 @@ def collect(targets_file: Path, output: Path, timeout: int = 90) -> int:
         if target["cluster"]:
             args.append(f"--cluster={target['cluster']}")
         args.extend([target["host"], command])
-        completed = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
-        results.append({"host": target["host"], "profile": target["profile"], "success": completed.returncode == 0,
-                        "returncode": completed.returncode, "stdout": completed.stdout})
+        try:
+            completed = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+            success = completed.returncode == 0
+            reason = '' if success else failure_reason(completed.stderr)
+            result = {"host": target["host"], "profile": target["profile"], "success": success,
+                      "returncode": completed.returncode, "stdout": completed.stdout, "error": reason}
+        except subprocess.TimeoutExpired:
+            result = {"host": target["host"], "profile": target["profile"], "success": False,
+                      "returncode": None, "stdout": "", "error": 'Превышено время ожидания команды Teleport.'}
+        if not result['success']:
+            print(f"Ошибка сбора ПО для {target['host']}: {result['error']}", file=sys.stderr, flush=True)
+        results.append(result)
     destination = output / "teleport-software.json"
     descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:

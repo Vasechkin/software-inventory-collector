@@ -1,11 +1,12 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from software_inventory.core import cve_export, normalize
-from software_inventory.teleport import collect, load_targets
+from software_inventory.teleport import collect, load_targets, failure_reason
 
 
 class InventoryTests(unittest.TestCase):
@@ -53,6 +54,27 @@ class InventoryTests(unittest.TestCase):
             targets = load_targets(source)
         self.assertEqual(targets[0]["proxy"], "proxy.example")
         self.assertEqual(targets[0]["login"], "teleport-user")
+
+    def test_teleport_error_category_does_not_expose_raw_stderr(self):
+        raw = 'authentication handshake failed: context deadline exceeded SECRET_VALUE'
+        reason = failure_reason(raw)
+        self.assertIn('Тайм-аут', reason)
+        self.assertNotIn('SECRET_VALUE', reason)
+
+    @patch("software_inventory.teleport.subprocess.run")
+    @patch("software_inventory.teleport.shutil.which", return_value="/usr/bin/tsh")
+    def test_timeout_saves_failure_and_continues_to_next_target(self, which, run):
+        run.side_effect = [subprocess.TimeoutExpired('tsh', 1),
+                           subprocess.CompletedProcess(['tsh'], 0, stdout='pkg\t1\n', stderr='')]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            targets = root / 'targets.csv'
+            targets.write_text('host,profile,enabled\nfirst,linux,true\nsecond,linux,true\n')
+            self.assertEqual(collect(targets, root / 'output', timeout=1), 1)
+            result = json.loads((root / 'output/teleport-software.json').read_text())['results']
+            self.assertFalse(result[0]['success'])
+            self.assertIn('время ожидания', result[0]['error'])
+            self.assertTrue(result[1]['success'])
 
     @patch("software_inventory.teleport.subprocess.run")
     @patch("software_inventory.teleport.shutil.which", return_value="/usr/bin/tsh")
