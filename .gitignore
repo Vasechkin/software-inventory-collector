@@ -9,3 +9,5 @@ teleport-run/
 inventory.json
 cve-matching.json
 targets.private.csv
+
+incident-runs/
